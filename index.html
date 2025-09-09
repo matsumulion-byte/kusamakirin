@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>左=草間 / 右=樹木｜スワイプ判定（5回/ラウンド）</title>
+<style>
+  :root{--bg:#0f1115;--card:#181b22;--txt:#f2f4f8;--mut:#9aa0a6;--ok:#16a34a;--ng:#ef4444;--acc:#fbbf24;--bonus:#38bdf8}
+  *{box-sizing:border-box}html,body{height:100%}
+  body{margin:0;background:var(--bg);color:var(--txt);font-family:system-ui,-apple-system,Segoe UI,Roboto,"Noto Sans JP",sans-serif;display:flex;flex-direction:column}
+  header{display:flex;gap:12px;align-items:center;padding:10px 14px;position:sticky;top:0;background:linear-gradient(#0f1115,rgba(15,17,21,.6));backdrop-filter:blur(6px);z-index:10}
+  .score{font-weight:700}
+  .progress{flex:1;height:6px;background:#252a34;border-radius:999px;overflow:hidden}
+  .bar{height:100%;width:0;background:linear-gradient(90deg,var(--acc),#22c55e)}
+  main{flex:1;display:grid;place-items:center;padding:12px}
+  .stage{width:min(640px,92vw);height:min(78vh,760px);position:relative}
+  .card{position:absolute;inset:8px 8px 112px;background:var(--card);border-radius:18px;box-shadow:0 14px 36px rgba(0,0,0,.4);overflow:hidden;touch-action:none;user-select:none;display:grid;grid-template-rows:1fr auto}
+  .card img{width:100%;height:100%;object-fit:cover}
+  .cap{padding:8px 10px;font-size:12px;color:var(--mut);background:rgba(0,0,0,.35)}
+  .badge{position:absolute;top:12px;padding:6px 10px;border-radius:999px;font-weight:800;font-size:12px;opacity:0;transform:scale(.9)}
+  .ok{left:12px;background:rgba(22,163,74,.95)}
+  .ng{right:12px;background:rgba(239,68,68,.95)}
+  .bonus{left:50%;transform:translate(-50%,0) scale(.9);background:rgba(56,189,248,.95)}
+  .show{opacity:1;transform:translate(-50%,0) scale(1)}
+  .pad{position:absolute;left:0;right:0;bottom:8px;display:flex;gap:8px;padding:8px}
+  .btn{flex:1;padding:12px 10px;border-radius:14px;border:1px solid #2b2f39;background:#14171d;color:var(--txt);font-weight:700;font-size:14px}
+  footer{padding:6px 10px;color:var(--mut);text-align:center;font-size:12px}
+  .kbd{border:1px solid #2b2f39;border-bottom-width:2px;border-radius:6px;padding:1px 4px;font-weight:700}
+  .toast{position:fixed;top:64px;left:50%;transform:translateX(-50%);background:rgba(0,0,0,.6);border:1px solid #2b2f39;padding:8px 12px;border-radius:9999px;color:#e5e7eb;font-size:12px;z-index:10}
+</style>
+</head>
+<body>
+  <header>
+    <div class="score" aria-live="polite">0 / 0（+0 bonus）</div>
+    <div class="progress" aria-hidden="true"><div class="bar"></div></div>
+  </header>
+
+  <main>
+    <div class="stage" id="stage" aria-live="polite" aria-atomic="true"></div>
+  </main>
+
+  <!-- ※シークレット仕様のため「上（コシノ）」ボタンは出しません -->
+  <div class="pad">
+    <button class="btn" id="leftBtn" aria-label="左：草間彌生">← 左（草間）</button>
+    <button class="btn" id="rightBtn" aria-label="右：樹木希林">右（樹木） →</button>
+  </div>
+
+  <!-- 表示上は通常操作だけを案内 -->
+  <div class="toast" id="toast">左=草間彌生 / 右=樹木希林</div>
+  <footer>ヒント：<span class="kbd">←</span> / <span class="kbd">→</span> でも操作可</footer>
+
+<script>
+  // ====== 設定 ======
+  const ROUND_SIZE = 5;          // 1ゲームの選択回数は常に5
+  let gamesSinceJunko = 0;       // コシノ未出ゲーム数カウンタ（2〜3ゲームに1回出す）
+
+  // ====== データ（ダミー画像パスを差し替えてください） ======
+  const base = [
+    {src:"assets/kusama1.jpg", who:"kusama", credit:"草間彌生"},
+    {src:"assets/kiki1.jpg",   who:"kiki",   credit:"樹木希林"},
+    {src:"assets/kusama2.jpg", who:"kusama", credit:"草間彌生"},
+    {src:"assets/kiki2.jpg",   who:"kiki",   credit:"樹木希林"},
+    {src:"assets/kusama3.jpg", who:"kusama", credit:"草間彌生"},
+    {src:"assets/kiki3.jpg",   who:"kiki",   credit:"樹木希林"},
+    // 必要なら枚数を増やしてOK
+  ];
+  const junkoCard = {src:"assets/junko1.jpg", who:"junko", credit:""}; // コシノ（BONUS）
+
+  // ====== ユーティリティ ======
+  const $ = s => document.querySelector(s);
+  const shuffle = a => a.map(v=>[Math.random(),v]).sort((x,y)=>x[0]-y[0]).map(v=>v[1]);
+
+  // ====== 状態 ======
+  let deck = [];
+  let i = 0, ok = 0, bonus = 0;
+  let totalNormal = 0; // 今ラウンドの通常枚数（4 or 5）
+
+  const stage = $("#stage");
+  const scoreEl = $(".score");
+  const barEl = $(".bar");
+  const toast = $("#toast");
+
+  // ====== デッキ生成：5枚固定＋コシノ出現調整 ======
+  function buildDeckForGame() {
+    const normals = shuffle(base.slice()).slice(0, ROUND_SIZE);
+
+    // 出現ルール：2ゲーム連続で出てなければ約1/3で出す。3ゲーム目は必ず出す。
+    let includeJunko = false;
+    if (gamesSinceJunko >= 2) {
+      includeJunko = true;            // 3回目は強制
+      gamesSinceJunko = 0;
+    } else {
+      includeJunko = Math.random() < 0.33; // 体感3回に1回
+      gamesSinceJunko = includeJunko ? 0 : (gamesSinceJunko + 1);
+    }
+
+    let d = normals;
+    if (includeJunko) {
+      const idx = Math.floor(Math.random() * ROUND_SIZE);
+      d = normals.slice();
+      d[idx] = junkoCard;             // 1枚だけ置き換え
+    }
+    return shuffle(d);
+  }
+
+  // ====== ヘッダー＆進捗 ======
+  function updateHeader(){
+    scoreEl.textContent = `${ok} / ${totalNormal}（+${bonus} bonus）`;
+    barEl.style.width = `${(i / ROUND_SIZE) * 100}%`; // 5回で満タン
+  }
+  function showToastOnce(){ setTimeout(()=>toast.style.display='none', 2200); }
+  function preload(){ deck.forEach(d=>{const im = new Image(); im.src = d.src;}); }
+
+  // ====== カード生成・スワイプ検出 ======
+  function makeCard(item){
+    const el = document.createElement("div");
+    el.className = "card";
+    el.innerHTML = `
+      <img src="${item.src}" alt="人物写真">
+      <div class="cap">${item.credit||""}</div>
+      <div class="badge ok">○ 正解</div>
+      <div class="badge ng">× 不正解</div>
+      <div class="badge bonus">★ BONUS!</div>`;
+    attachSwipe(el, dir => onAnswer(dir, item, el));
+    return el;
+  }
+
+  function attachSwipe(card, onRelease){
+    let sx=0, sy=0, dx=0, dy=0, drag=false;
+    const thX = 80, thY = 100;
+    const rotK = 18;
+
+    function down(e){
+      drag=true;
+      const t = e.touches? e.touches[0] : e;
+      sx=t.clientX; sy=t.clientY;
+    }
+    function move(e){
+      if(!drag) return;
+      const t = e.touches? e.touches[0] : e;
+      dx=t.clientX - sx; dy=t.clientY - sy;
+      const rot=Math.max(-1,Math.min(1,dx/200))*rotK;
+      card.style.transition="transform 0s";
+      card.style.transform=`translate(${dx}px,${dy}px) rotate(${rot}deg)`;
+    }
+    function up(){
+      if(!drag) return; drag=false;
+      let dir = null;
+      if (Math.abs(dx) > Math.abs(dy)) {
+        if (dx < -thX) dir = "left";
+        if (dx >  thX) dir = "right";
+      } else {
+        if (dy < -thY) dir = "up";      // シークレット：上スワイプ
+      }
+
+      if(dir){
+        let offX=0, offY=0, rot=0;
+        if (dir==="left"){ offX=-innerWidth; rot=-18; }
+        if (dir==="right"){ offX= innerWidth; rot= 18; }
+        if (dir==="up"){ offY= -innerHeight*0.9; rot= 0; }
+        card.style.transition="transform .24s ease-out";
+        card.style.transform=`translate(${offX}px,${offY}px) rotate(${rot}deg)`;
+        setTimeout(()=>onRelease(dir),160);
+      }else{
+        card.style.transition="transform .2s ease";
+        card.style.transform="translate(0,0) rotate(0)";
+      }
+      dx=dy=0;
+    }
+
+    card.addEventListener("pointerdown",down);
+    card.addEventListener("pointermove",move);
+    card.addEventListener("pointerup",up);
+    card.addEventListener("pointercancel",up);
+    card.addEventListener("touchstart",down,{passive:true});
+    card.addEventListener("touchmove",move,{passive:true});
+    card.addEventListener("touchend",up);
+  }
+
+  // ====== 判定：左=草間 / 右=樹木 / 上=コシノBONUS（非表示仕様） ======
+  function onAnswer(dir, item, card){
+    if (dir === "up") {
+      const isBonus = item.who === "junko";
+      const badge = card.querySelector(".bonus");
+      if (isBonus) { bonus++; badge.classList.add("show"); }
+      else { card.querySelector(".ng").classList.add("show"); }
+      i++; updateHeader();
+      setTimeout(()=>{ card.remove(); next(); }, 140);
+      return;
+    }
+
+    const expect = (dir==="left") ? "kusama" : "kiki";
+    const correct = (item.who === expect);
+    card.querySelector(correct ? ".ok" : ".ng").classList.add("show");
+    if (item.who !== "junko" && correct) ok++; // 通常のみ正解加算
+    i++; updateHeader();
+    setTimeout(()=>{ card.remove(); next(); }, 140);
+  }
+
+  // ====== 進行 ======
+  function next(){
+    if(i >= ROUND_SIZE){
+      const done = document.createElement("div");
+      done.style.cssText="position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;gap:12px";
+      done.innerHTML = `
+        <div>
+          <h2>結果：${ok} / ${totalNormal}（+${bonus} BONUS）</h2>
+          <p style="opacity:.8">左=草間、右=樹木（シークレット有）</p>
+          <button id="restart" style="padding:10px 14px;border-radius:10px;border:0;background:var(--acc);font-weight:800">もう一度</button>
+        </div>`;
+      stage.appendChild(done);
+      $("#restart").addEventListener("click", start);
+      return;
+    }
+    stage.appendChild(makeCard(deck[i]));
+  }
+
+  function start(){
+    stage.innerHTML = "";
+    deck = buildDeckForGame();               // 5枚デッキを生成
+    i = 0; ok = 0; bonus = 0;
+    totalNormal = deck.filter(c => c.who !== "junko").length; // 4 or 5
+    updateHeader();
+    preload();
+    next();
+  }
+
+  // クリック/キー操作（上は案内しないが対応は保持）
+  const simulate = (dir)=>{
+    const card = stage.querySelector(".card:last-of-type") || stage.querySelector(".card");
+    if(!card) return;
+    let offX=0, offY=0, rot=0;
+    if (dir==="left"){ offX=-innerWidth; rot=-18; }
+    if (dir==="right"){ offX= innerWidth; rot= 18; }
+    if (dir==="up"){ offY= -innerHeight*0.9; rot=0; }
+    card.style.transition="transform .2s ease-out";
+    card.style.transform=`translate(${offX}px,${offY}px) rotate(${rot}deg)`;
+    setTimeout(()=>{
+      const item = deck[i];
+      onAnswer(dir,item,card);
+    },140);
+  };
+  $("#leftBtn").addEventListener("click", ()=>simulate("left"));
+  $("#rightBtn").addEventListener("click", ()=>simulate("right"));
+  window.addEventListener("keydown", e=>{
+    if(e.key==="ArrowLeft") simulate("left");
+    if(e.key==="ArrowRight") simulate("right");
+    if(e.key==="ArrowUp")    simulate("up");   // シークレット
+  });
+
+  // 起動
+  start();
+  showToastOnce();
+</script>
+</body>
+</html>
